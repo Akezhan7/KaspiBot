@@ -6,6 +6,8 @@ from aiogram.exceptions import TelegramNetworkError
 from aiohttp import web
 
 from bot.crm_notifications import SupplierResponseNotifications
+from bot.crm_products import crm_product_flag_text
+from config import Config
 from database.migrations import DatabaseMigrations
 from database.schema import DatabaseSchema
 
@@ -56,5 +58,34 @@ async def test_crm_notification_retries_only_pending_admins_after_restart(tmp_pa
         assert "Хомут" in message["text"]
         assert not message["disable_notification"]
         assert message["reply_markup"].inline_keyboard[0][0].url == event["orderUrl"]
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_product_flags_use_the_monitoring_sku_and_distinguish_ambiguous_links(monkeypatch):
+    states = {
+        "910000101": {"status": "matched", "dumpingConnected": True},
+        "910000102": {"status": "matched", "dumpingConnected": False},
+        "910000103": {"status": "ambiguous"},
+        "910000104": {"status": "not_linked"},
+    }
+
+    async def flags(request):
+        assert request.headers["Authorization"] == "Bearer test-token"
+        return web.json_response(states[request.match_info["sku"]])
+
+    app = web.Application()
+    app.router.add_get("/kaspi-products/{sku}/flags", flags)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    monkeypatch.setattr(Config, "CRM_NOTIFICATIONS_URL", f"http://127.0.0.1:{runner.addresses[0][1]}")
+    monkeypatch.setattr(Config, "KASPIBOT_CRM_TOKEN", "test-token")
+    try:
+        assert "Демпинг подключён" in await crm_product_flag_text("910000101")
+        assert await crm_product_flag_text("910000102") == ""
+        assert "уточнить" in await crm_product_flag_text("910000103")
+        assert "не найдена" in await crm_product_flag_text("910000104")
     finally:
         await runner.cleanup()

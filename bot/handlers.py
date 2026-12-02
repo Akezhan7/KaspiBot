@@ -22,6 +22,7 @@ from database import (
 )
 from parser import KaspiParser
 from parser.title_utils import clean_product_title
+from .crm_products import crm_product_flag_text
 from .utils import validate_kaspi_url, paginate_list
 
 logger = logging.getLogger(__name__)
@@ -513,6 +514,7 @@ async def show_product_sellers(callback: CallbackQuery):
         product_url = product.get('url') or ''
         text = f"<b>{title}</b>\n\n"
         text += f"<b>SKU:</b> {hcode(sku)}\n"
+        text += await crm_product_flag_text(sku)
         if product_url:
             safe_url = html.escape(product_url, quote=True)
             text += f"<b>Ссылка:</b> <a href='{safe_url}'>открыть</a>\n"
