@@ -63,8 +63,9 @@ class SupplierResponseNotifications:
                         logger.warning("CRM notification API returned HTTP %s", response.status)
                         return
                     batch = await response.json()
+                forbidden_chats: set[int] = set()
                 for event in batch["notifications"]:
-                    delay = await self._deliver(event)
+                    delay = await self._deliver(event, forbidden_chats)
                     result = {"retryAfterSeconds": delay} if delay else {}
                     result_url = f"{self.url}/{event['id']}/result"
                     async with session.post(result_url, json=result, allow_redirects=False) as response:
@@ -76,13 +77,13 @@ class SupplierResponseNotifications:
         except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             logger.warning("CRM notification API unavailable: %s", type(error).__name__)
 
-    async def _deliver(self, event: dict) -> int | None:
+    async def _deliver(self, event: dict, forbidden_chats: set[int]) -> int | None:
         event_id = event["id"]
         message = format_supplier_response(event)
         markup = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Открыть заявку в CRM", url=event["orderUrl"]),
         ]])
-        delays = []
+        retry_after = None
 
         async with aiosqlite.connect(self.db_path) as db:
             async with db.execute(
@@ -91,7 +92,7 @@ class SupplierResponseNotifications:
             ) as cursor:
                 sent = {row[0] for row in await cursor.fetchall()}
             for chat_id in self.admin_ids:
-                if chat_id in sent:
+                if chat_id in sent or chat_id in forbidden_chats:
                     continue
                 try:
                     await self.bot.send_message(
@@ -105,8 +106,12 @@ class SupplierResponseNotifications:
                     self._telegram_resume_at = monotonic() + error.retry_after
                     logger.warning("Telegram rate limited CRM notification %s", event_id)
                     return max(10, min(error.retry_after, 3600))
+                except TelegramForbiddenError:
+                    forbidden_chats.add(chat_id)
+                    logger.warning("Telegram denied CRM notification %s to admin %s", event_id, chat_id)
+                    continue
                 except TelegramAPIError as error:
-                    delays.append(3600 if isinstance(error, TelegramForbiddenError) else 60)
+                    retry_after = 60
                     logger.warning("CRM notification %s to admin %s failed: %s",
                                    event_id, chat_id, type(error).__name__)
                     continue
@@ -116,5 +121,9 @@ class SupplierResponseNotifications:
                     (event_id, chat_id),
                 )
                 await db.commit()
+                sent.add(chat_id)
 
-        return min(delays) if delays else None
+        if retry_after is not None:
+            return retry_after
+        # Keep the event in CRM if Telegram denied every delivery.
+        return None if sent else 3600
